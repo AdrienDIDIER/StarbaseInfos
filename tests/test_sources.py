@@ -4,6 +4,7 @@ import os
 import sys
 import unittest
 from datetime import datetime, timedelta
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -18,10 +19,13 @@ from FlightTracker import (  # noqa: E402
     pick_tracked_launch,
     tfr_signal,
 )
+import NavWarnings  # noqa: E402
 from NavWarnings import (  # noqa: E402
     build_warning_post,
     collect_starbase_warnings,
+    fetch_warnings,
     parse_coordinates,
+    parse_daily_memo,
     parse_warning_windows,
 )
 from TFR import build_tfr_post, is_starbase_space_tfr, parse_tfr_detail  # noqa: E402
@@ -158,6 +162,119 @@ class NavWarningTests(unittest.TestCase):
         text, _ = build_warning_post("new", item, now=NOW)
         self.assertIn("🌐 Nov 13, 22:45 → Nov 14, 01:28 UTC", text)
         self.assertIn("+2 alternate windows", text)
+
+
+MEMO_NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+
+
+def _memo(authority, *warnings, as_of="171555Z DEC"):
+    """Minimal daily memo in NGA's layout: header, boilerplate, then 'DTG / identifier / text' blocks."""
+    blocks = [f"{authority} IN FORCE AS OF {as_of}.", "To receive Broadcast Warning messages via email, go to\nmsi.nga.mil."]
+    blocks += [f"171200Z DEC 26\n{authority} {number}/26.\n{text}" for number, text in warnings]
+    return "\n" + "\n\n".join(blocks) + "\n\n"
+
+
+class _Resp:
+    def __init__(self, status=200, text="", payload=None):
+        self.status_code, self.text, self._payload = status, text, payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise NavWarnings.requests.HTTPError(f"{self.status_code} Service Unavailable")
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not JSON")
+        return self._payload
+
+
+class NavDailyMemoTests(unittest.TestCase):
+    """Real NAVAREA IV in-force memo of 17 Dec 2026, trimmed (NGA's fallback while the API is down)."""
+
+    def setUp(self):
+        with open(os.path.join(FIXTURES, "nga_daily_memo_IV_2026-12-17.txt"), encoding="utf-8") as f:
+            self.raw = f.read()
+
+    def test_memo_reads_like_the_api(self):
+        warnings = parse_daily_memo(self.raw, "4", MEMO_NOW)
+        self.assertEqual([w["msgNumber"] for w in warnings], [2026, 2024, 452, 451, 413, 345, 222, 277])
+        first = warnings[0]
+        self.assertEqual((first["navArea"], first["msgYear"], first["issueDate"]), ("4", 2026, "130117Z DEC 2026"))
+        self.assertTrue(first["text"].startswith("GULF OF AMERICA.\nTEXAS.\n1. HAZARDOUS OPERATIONS, SPACE DEBRIS"))
+        self.assertTrue(first["text"].endswith("2. CANCEL THIS MSG 082329Z JAN 27."))
+
+    def test_warnings_written_without_a_blank_line_are_split(self):
+        warnings = {w["msgNumber"]: w for w in parse_daily_memo(self.raw, "4", MEMO_NOW)}
+        self.assertEqual(warnings[451]["text"], "CARIBBEAN SEA.\nVENEZUELA.\nPUNTA PALANQUETE LIGHT 10-49.90N 064-12.60W\nUNLIT.")
+        self.assertEqual(warnings[222]["subregion"], "24")
+
+    def test_legacy_msgid_notice(self):
+        warnings = {w["msgNumber"]: w for w in parse_daily_memo(self.raw, "4", MEMO_NOW)}
+        self.assertEqual((warnings[277]["msgYear"], warnings[277]["issueDate"]), (2021, ""))
+        self.assertTrue(warnings[277]["text"].startswith("BAY OF CAMPECHE."))
+        self.assertNotIn("MSGID", warnings[222]["text"])
+        self.assertNotIn("RMKS", warnings[222]["text"])
+
+    def test_same_keys_as_the_api(self):
+        items = collect_starbase_warnings(parse_daily_memo(self.raw, "4", MEMO_NOW), MEMO_NOW)
+        self.assertEqual(list(items), ["4-2026/2026"])
+        self.assertEqual(items["4-2026/2026"]["reference"], "NAVAREA IV 2026/26")
+        self.assertEqual(items["4-2026/2026"]["begin"], datetime(2026, 12, 21, 19, 23, tzinfo=UTC))
+
+    def test_unreadable_memos_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "HYDROLANT"):
+            parse_daily_memo(self.raw, "A", MEMO_NOW)
+        with self.assertRaisesRegex(ValueError, "old"):
+            parse_daily_memo(self.raw, "4", MEMO_NOW + timedelta(days=4))
+        with self.assertRaisesRegex(ValueError, "header"):
+            parse_daily_memo("<!DOCTYPE html><html>MSI IS CURRENTLY UNDER MAINTENANCE</html>", "4", MEMO_NOW)
+        # Un identifiant dans un format inconnu ne doit pas fusionner deux avis en silence
+        with self.assertRaisesRegex(ValueError, "130117Z DEC 26"):
+            parse_daily_memo(self.raw.replace("NAVAREA IV 2026/26\n", "NAVAREA IV 2026-26\n"), "4", MEMO_NOW)
+        with self.assertRaisesRegex(ValueError, "no warning"):
+            parse_daily_memo(_memo("NAVAREA IV"), "4", MEMO_NOW)
+
+    def test_memo_of_last_december_read_in_january(self):
+        raw = _memo("NAVAREA IV", (5, "GULF OF AMERICA."), as_of="311600Z DEC")
+        (warning,) = parse_daily_memo(raw, "4", datetime(2027, 1, 1, 9, 0, tzinfo=UTC))
+        self.assertEqual(warning["msgNumber"], 5)
+
+
+class NavFetchFallbackTests(unittest.TestCase):
+    def _get(self, api, memos):
+        def fake_get(url, **kwargs):
+            if url == NavWarnings.NGA_WARNINGS_URL:
+                return api
+            return memos[url.rsplit("/", 1)[-1]]
+        return mock.patch.object(NavWarnings.requests, "get", side_effect=fake_get)
+
+    def _memos(self, **override):
+        memos = {
+            f"DailyMem{code}.txt": _Resp(text=_memo(authority, (100, f"{authority} TEST AREA.")))
+            for code, authority in [("IV", "NAVAREA IV"), ("XII", "NAVAREA XII"), ("LAN", "HYDROLANT"),
+                                    ("PAC", "HYDROPAC"), ("ARC", "HYDROARC")]
+        }
+        memos.update(override)
+        return memos
+
+    def test_api_first(self):
+        api = _Resp(payload={"broadcast-warn": [{"navArea": "4", "msgNumber": 1, "msgYear": 2026, "text": "X"}]})
+        with self._get(api, {}) as get:
+            self.assertEqual(len(fetch_warnings(MEMO_NOW)), 1)
+        self.assertEqual(get.call_count, 1)
+
+    def test_daily_memos_when_the_api_is_down(self):
+        with self._get(_Resp(status=503, text="<html>maintenance</html>"), self._memos()):
+            warnings = fetch_warnings(MEMO_NOW)
+        self.assertEqual(sorted(w["navArea"] for w in warnings), ["12", "4", "A", "C", "P"])
+        self.assertTrue(all(w["msgNumber"] == 100 and w["msgYear"] == 2026 for w in warnings))
+
+    def test_one_missing_memo_fails_the_run(self):
+        # Une zone manquante passerait pour une zone sans avis et ferait poster de faux CANCELLED
+        memos = self._memos(**{"DailyMemPAC.txt": _Resp(status=503, text="<html>maintenance</html>")})
+        with self._get(_Resp(status=503), memos):
+            with self.assertRaisesRegex(RuntimeError, "API.*503.*daily memos.*HYDROPAC"):
+                fetch_warnings(MEMO_NOW)
 
 
 class FlightTrackerTests(unittest.TestCase):
