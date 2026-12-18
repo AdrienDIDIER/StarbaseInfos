@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -24,6 +24,11 @@ USER_AGENT = (
 )
 # Avis de navigation de la NGA (NAVAREA IV couvre le golfe) : les zones de danger des lancements y sont publiées
 NGA_WARNINGS_URL = "https://msi.nga.mil/api/publications/broadcast-warn"
+# Listes quotidiennes des avis en vigueur, servies par la page de maintenance quand l'API est coupée
+NGA_DAILY_MEMO_URL = "https://msi.nga.mil/apology_objects/DailyMem{code}.txt"
+_DAILY_MEMO_CODES = {"4": "IV", "12": "XII", "A": "LAN", "P": "PAC", "C": "ARC"}
+# Les listes sont refaites chaque jour : au-delà, un avis annulé y resterait trop longtemps
+DAILY_MEMO_MAX_AGE = timedelta(days=3)
 NAV_COLLECTION = "NavWarnings"
 
 NAV_SOURCE_LABEL = "Source: NGA maritime safety info"
@@ -49,7 +54,7 @@ _LON_RANGE = (-98.0, -94.5)
 # HTTP
 # ---------------------------
 
-def fetch_warnings() -> List[Dict[str, Any]]:
+def fetch_api_warnings() -> List[Dict[str, Any]]:
     resp = requests.get(
         NGA_WARNINGS_URL,
         params={"status": "active", "output": "json"},
@@ -64,9 +69,115 @@ def fetch_warnings() -> List[Dict[str, Any]]:
     return warnings
 
 
+def fetch_memo_warnings(now: datetime) -> List[Dict[str, Any]]:
+    """All five daily memos, or an error: a missing area would read as an area with no warning."""
+    warnings: List[Dict[str, Any]] = []
+    for area, code in _DAILY_MEMO_CODES.items():
+        try:
+            resp = requests.get(
+                NGA_DAILY_MEMO_URL.format(code=code),
+                headers={"User-Agent": USER_AGENT, "Accept": "text/plain"},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            warnings.extend(parse_daily_memo(resp.text, area, now))
+        except Exception as e:
+            raise RuntimeError(f"{_NAV_AREA_LABELS[area]}: {e}") from e
+    return warnings
+
+
+def fetch_warnings(now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    """The broadcast-warn API, or NGA's daily in-force memos while the API is down."""
+    try:
+        return fetch_api_warnings()
+    except Exception as api_error:
+        logging.warning(f"[NAV] NGA API unavailable ({api_error}), reading the daily in-force memos instead.")
+        try:
+            warnings = fetch_memo_warnings(now or now_utc())
+        except Exception as memo_error:
+            raise RuntimeError(f"API: {api_error}; daily memos: {memo_error}") from memo_error
+        logging.info(f"[NAV] {len(warnings)} warnings read from the daily memos.")
+        return warnings
+
+
 # ---------------------------
 # Parsing
 # ---------------------------
+
+_MEMO_HEADER_RE = re.compile(r"^(.+?) IN FORCE AS OF (\d{2})(\d{2})(\d{2})Z ([A-Z]{3})\.?$")
+# 130117Z DEC 26 : date d'émission, sur la ligne juste avant l'identifiant
+_MEMO_DTG_RE = re.compile(r"^(\d{6})Z ([A-Z]{3}) (\d{2})$")
+
+
+def _memo_as_of(header: str, now: datetime) -> Tuple[str, datetime]:
+    m = _MEMO_HEADER_RE.match(header)
+    if not m or m.group(5) not in _MONTHS:
+        raise ValueError(f"unexpected memo header: {header[:80]!r}")
+    day, hour, minute = (int(g) for g in m.group(2, 3, 4))
+    month = _MONTHS.index(m.group(5)) + 1
+    as_of = datetime(now.year, month, day, hour, minute, tzinfo=UTC)
+    # L'en-tête n'a pas d'année : une liste de décembre lue en janvier est de l'année d'avant
+    if as_of > now + timedelta(days=1):
+        as_of = as_of.replace(year=now.year - 1)
+    return m.group(1).strip(), as_of
+
+
+def parse_daily_memo(raw: str, area: str, now: datetime) -> List[Dict[str, Any]]:
+    """
+    NGA daily in-force memo (DailyMemIV.txt...) -> warnings shaped like the broadcast-warn API
+    (navArea, msgNumber, msgYear, subregion, issueDate, text). Each warning starts with its
+    identifier line 'NAVAREA IV 2026/26' or 'NAVAREA IV 222/26(24).', preceded by its date line
+    or, for old notices, by 'MSGID/...' and 'RMKS/'. Warnings are not always split by a blank
+    line, so the identifier lines are what separates them.
+    Raises ValueError on anything unexpected rather than returning a partial list.
+    """
+    authority = _NAV_AREA_LABELS[area]
+    lines = [line.rstrip() for line in raw.replace("\r", "").split("\n")]
+    body_start = next((i for i, line in enumerate(lines) if line), None)
+    if body_start is None:
+        raise ValueError(f"{authority} memo is empty")
+    header_authority, as_of = _memo_as_of(lines[body_start], now)
+    if header_authority != authority:
+        raise ValueError(f"expected the {authority} memo, got {header_authority}")
+    if now - as_of > DAILY_MEMO_MAX_AGE:
+        raise ValueError(f"{authority} memo is too old (in force as of {as_of:%Y-%m-%d %H:%MZ})")
+
+    id_re = re.compile(r"^" + re.escape(authority) + r" (\d+)/(\d{2})(?:\((\w+)\))?\.?$")
+    starts: List[Tuple[int, int]] = []  # (first line of the warning, identifier line)
+    for i in range(body_start + 1, len(lines)):
+        if not id_re.match(lines[i]):
+            continue
+        start = i
+        if _MEMO_DTG_RE.match(lines[i - 1]):
+            start = i - 1
+        elif lines[i - 1] == "RMKS/":
+            start = i - 2 if lines[i - 2].startswith("MSGID/") else i - 1
+        starts.append((start, i))
+
+    # Une ligne de date sans identifiant derrière : format changé, les avis seraient fusionnés
+    id_lines = {i for _, i in starts}
+    for i in range(body_start + 1, len(lines)):
+        if _MEMO_DTG_RE.match(lines[i]) and i + 1 not in id_lines:
+            raise ValueError(f"{authority} memo: date line {lines[i]!r} not followed by a warning number")
+    if not starts:
+        raise ValueError(f"{authority} memo lists no warning")
+
+    warnings: List[Dict[str, Any]] = []
+    for n, (start, i) in enumerate(starts):
+        end = starts[n + 1][0] if n + 1 < len(starts) else len(lines)
+        number, year, subregion = id_re.match(lines[i]).groups()
+        dtg = _MEMO_DTG_RE.match(lines[start]) if start == i - 1 else None
+        warnings.append({
+            "msgYear": 2000 + int(year),
+            "msgNumber": int(number),
+            "navArea": area,
+            "subregion": subregion or "",
+            "issueDate": f"{dtg.group(1)}Z {dtg.group(2)} 20{dtg.group(3)}" if dtg else "",
+            "status": "A",
+            "text": "\n".join(lines[i + 1:end]).strip("\n"),
+        })
+    return warnings
+
 
 def parse_coordinates(text: str) -> List[Tuple[float, float]]:
     coords = []
@@ -226,7 +337,7 @@ def run_nav_warning_checks() -> None:
     now = now_utc()
 
     try:
-        current = collect_starbase_warnings(fetch_warnings(), now)
+        current = collect_starbase_warnings(fetch_warnings(now), now)
     except Exception as e:
         report_failure(db, "navwarn-fetch", f"Cannot read NGA broadcast warnings: {e}", threshold=6)
         raise
@@ -251,7 +362,7 @@ def preview(path: Optional[str] = None) -> None:
         with open(path, encoding="utf-8") as f:
             warnings = json.load(f)["broadcast-warn"]
     else:
-        warnings = fetch_warnings()
+        warnings = fetch_warnings(now)
     current = collect_starbase_warnings(warnings, now)
     print(f"{len(warnings)} active warnings, {len(current)} launch hazard notice(s) near Starbase.\n")
     for key, item in current.items():
